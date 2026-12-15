@@ -1,0 +1,1 @@
+{ "extends": "./tsconfig.json", "include": ["src", "prisma.config.ts"], "compilerOptions": { "rootDir": ".", "outDir": "dist" } }
