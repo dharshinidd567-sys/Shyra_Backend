@@ -10,7 +10,9 @@ export function parseUrl(url: string) {
 }
 export async function adminConnection(url: string, database?: string) {
   const { conn } = parseUrl(url)
-  return mysql.createConnection({ ...conn, database, multipleStatements: true })
+  // Loopback only: lets a caching_sha2_password user connect over plain TCP on this machine.
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(conn.host)
+  return mysql.createConnection({ ...conn, database, multipleStatements: true, ...(loopback ? { allowPublicKeyRetrieval: true } : {}) })
 }
 const ident = (n: string) => { if (!/^[A-Za-z0-9_]+$/.test(n)) throw new Error('Bad database name'); return '`' + n + '`' }
 export async function createDatabase(url: string, opts: { drop?: boolean } = {}) {
