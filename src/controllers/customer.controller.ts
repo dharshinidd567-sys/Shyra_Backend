@@ -1,14 +1,13 @@
 import type { Request, Response } from 'express'
 import { z } from 'zod'
-import { db } from '../db.js'
 import { notFound, ok } from '../lib/errors.js'
 import { nameSchema, num } from '../lib/util.js'
+import { customerModel, purchaseModel, redemptionModel, stampTransactionModel, userModel } from '../models/index.js'
 import { milestoneViews } from '../services/loyalty.js'
 
 async function myCard(req: Request) {
   const a = req.auth!
-  const c = await db().customer.findFirst({
-    where: { userId: a.userId, shopId: a.customerShopId!, deletedAt: null }, include: { shop: true } })
+  const c = await customerModel.findCardForUser(a.userId, a.customerShopId!)
   if (!c || c.shop.deletedAt) throw notFound('customer_not_found', 'Loyalty card not found')
   return c
 }
@@ -25,7 +24,7 @@ export async function getProfile(req: Request, res: Response) {
 
 export async function updateProfile(req: Request, res: Response) {
   const b = z.object({ full_name: nameSchema }).parse(req.body)
-  await db().user.update({ where: { id: req.auth!.userId }, data: { fullName: b.full_name } })
+  await userModel.update(req.auth!.userId, { fullName: b.full_name })
   ok(res, { full_name: b.full_name })
 }
 
@@ -47,13 +46,13 @@ export async function getLoyaltyCard(req: Request, res: Response) {
 
 export async function getStamps(req: Request, res: Response) {
   const c = await myCard(req)
-  const rows = await db().stampTransaction.findMany({ where: { customerId: c.id, shopId: c.shopId }, orderBy: { createdAt: 'desc' }, take: 200 })
+  const rows = await stampTransactionModel.listForCustomer(c.shopId, c.id, 200)
   ok(res, rows.map(r => ({ id: r.id, type: r.type, stamps: r.stamps, balance_after: r.balanceAfter, reason: r.reason, created_at: r.createdAt })))
 }
 
 export async function getPurchases(req: Request, res: Response) {
   const c = await myCard(req)
-  const rows = await db().purchase.findMany({ where: { customerId: c.id, shopId: c.shopId }, orderBy: { createdAt: 'desc' }, take: 200 })
+  const rows = await purchaseModel.listForCustomer(c.shopId, c.id, 200)
   ok(res, rows.map(p => ({ id: p.id, amount: num(p.amount), stamps_awarded: p.stampsAwarded, status: p.status, created_at: p.createdAt })))
 }
 
@@ -61,7 +60,7 @@ export async function getRewards(req: Request, res: Response) {
   const c = await myCard(req)
   const [milestones, reds] = await Promise.all([
     milestoneViews(c.shopId, c.stampBalance, c.id),
-    db().rewardRedemption.findMany({ where: { customerId: c.id, shopId: c.shopId }, include: { reward: true, milestone: true }, orderBy: { redeemedAt: 'desc' } }),
+    redemptionModel.listForCustomer(c.shopId, c.id),
   ])
   ok(res, { stamp_balance: c.stampBalance, milestones,
     redemptions: reds.map(r => ({ id: r.id, reward: r.reward.name, milestone: r.milestone.title, redeemed_at: r.redeemedAt })) })

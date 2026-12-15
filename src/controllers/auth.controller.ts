@@ -3,6 +3,7 @@ import { hash, verify } from '@node-rs/argon2'
 import { z } from 'zod'
 import { config } from '../config.js'
 import { db } from '../db.js'
+import { customerModel, shopModel, userModel } from '../models/index.js'
 import { audit } from '../lib/audit.js'
 import { AppError, conflict, notFound, ok, unauthorized } from '../lib/errors.js'
 import { customerCode, nameSchema, phoneSchema, randomToken, slugSchema } from '../lib/util.js'
@@ -31,19 +32,19 @@ function recordFailure(email: string) {
 async function resolveShop(s?: string) {
   const sl = s ?? config.DEFAULT_SHOP_SLUG
   if (!sl) throw new AppError(400, 'shop_required', 'Shop is required')
-  const shop = await db().shop.findFirst({ where: { slug: sl, deletedAt: null } })
+  const shop = await shopModel.findActiveBySlug(sl)
   if (!shop) throw notFound('shop_not_found', 'Shop not found')
   return shop
 }
 
 async function ensureCustomer(userId: string, shopId: string) {
-  const existing = await db().customer.findUnique({ where: { shopId_userId: { shopId, userId } } })
+  const existing = await customerModel.findByShopAndUser(shopId, userId)
   if (existing) return existing
   for (let i = 0; i < 5; i++) {
     try {
-      return await db().customer.create({ data: { shopId, userId, customerCode: customerCode(), qrToken: randomToken() } })
+      return await customerModel.create({ shopId, userId, customerCode: customerCode(), qrToken: randomToken() })
     } catch (e) {
-      const again = await db().customer.findUnique({ where: { shopId_userId: { shopId, userId } } })
+      const again = await customerModel.findByShopAndUser(shopId, userId)
       if (again) return again
       if (i === 4) throw e
     }
@@ -66,17 +67,17 @@ export async function register(req: Request, res: Response) {
 
   if (!(b.email && b.password)) {
     const phone = b.phone!
-    const existing = await db().user.findUnique({ where: { phone } })
-    if (!existing) await db().user.create({ data: { phone, fullName: b.full_name } })
-    else if (!existing.phoneVerifiedAt && !existing.deletedAt) await db().user.update({ where: { id: existing.id }, data: { fullName: b.full_name } })
+    const existing = await userModel.findByPhone(phone)
+    if (!existing) await userModel.create({ phone, fullName: b.full_name })
+    else if (!existing.phoneVerifiedAt && !existing.deletedAt) await userModel.update(existing.id, { fullName: b.full_name })
     // An existing verified number just receives a login code: the response is identical (no account enumeration).
     const blocked = existing && (existing.deletedAt || existing.status !== 'active')
     const devCode = blocked ? undefined : await sendOtp(phone, existing?.phoneVerifiedAt ? 'login' : 'register', req.ip)
     return ok(res, otpResponse(devCode), 201)
   }
-  if (await db().user.findUnique({ where: { email: b.email } }))
+  if (await userModel.findByEmail(b.email))
     throw conflict('email_taken', 'An account with this email already exists. Please sign in.')
-  const user = await db().user.create({ data: { email: b.email, fullName: b.full_name, passwordHash: await hash(b.password!) } })
+  const user = await userModel.create({ email: b.email, fullName: b.full_name, passwordHash: await hash(b.password!) })
   const customer = await ensureCustomer(user.id, shop.id)
   await db().$transaction(tx => audit(tx, { shopId: shop.id, actorId: user.id, action: 'auth.register', entityType: 'user', entityId: user.id, ip: req.ip }))
   ok(res, customerSession(user, shop.id, customer.customerCode), 201)
@@ -84,7 +85,7 @@ export async function register(req: Request, res: Response) {
 
 export async function requestOtp(req: Request, res: Response) {
   const b = z.object({ phone: phoneSchema }).parse(req.body)
-  const user = await db().user.findFirst({ where: { phone: b.phone, deletedAt: null, status: 'active' } })
+  const user = await userModel.findActiveByPhone(b.phone)
   const devCode = user ? await sendOtp(b.phone, user.phoneVerifiedAt ? 'login' : 'register', req.ip) : undefined
   ok(res, otpResponse(devCode)) // same response whether or not the number exists
 }
@@ -92,10 +93,10 @@ export async function requestOtp(req: Request, res: Response) {
 export async function confirmOtp(req: Request, res: Response) {
   const b = z.object({ phone: phoneSchema, code: z.string().regex(/^\d{6}$/, 'Enter the 6-digit code'), shop_slug: slug }).parse(req.body)
   const shop = await resolveShop(b.shop_slug)
-  const user = await db().user.findFirst({ where: { phone: b.phone, deletedAt: null, status: 'active' } })
+  const user = await userModel.findActiveByPhone(b.phone)
   if (!user) throw new AppError(400, 'invalid_code', 'Invalid or expired code')
   await verifyOtp(b.phone, b.code)
-  if (!user.phoneVerifiedAt) await db().user.update({ where: { id: user.id }, data: { phoneVerifiedAt: new Date() } })
+  if (!user.phoneVerifiedAt) await userModel.update(user.id, { phoneVerifiedAt: new Date() })
   const customer = await ensureCustomer(user.id, shop.id)
   await db().$transaction(tx => audit(tx, { shopId: shop.id, actorId: user.id, action: 'auth.login_otp', entityType: 'user', entityId: user.id, ip: req.ip }))
   ok(res, customerSession(user, shop.id, customer.customerCode))
@@ -105,8 +106,7 @@ export async function confirmOtp(req: Request, res: Response) {
 export async function login(req: Request, res: Response) {
   const b = z.object({ identifier: emailSchema, password: z.string().min(1).max(128), shop_slug: slug }).parse(req.body)
   assertNotLocked(b.identifier)
-  const user = await db().user.findFirst({
-    where: { email: b.identifier, deletedAt: null, status: 'active' }, include: { shopAdmins: { where: { deletedAt: null } } } })
+  const user = await userModel.findActiveByEmailWithAdmins(b.identifier)
 
   const good = await verify(user?.passwordHash ?? DUMMY_HASH, b.password).catch(() => false)
   if (!user || !user.passwordHash || !good) {
