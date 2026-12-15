@@ -19,6 +19,8 @@ const schema = z.object({
   TWILIO_FROM: z.string().optional(),
   MSG91_AUTH_KEY: z.string().optional(),
   MSG91_TEMPLATE_ID: z.string().optional(),
+  // Comma-separated Google OAuth client IDs (web/android/ios) accepted for "Continue with Google". Empty = disabled.
+  GOOGLE_CLIENT_IDS: z.string().optional(),
   CORS_ORIGINS: z.string().default('*'),
   TRUST_PROXY: z.coerce.number().default(0),
   DEFAULT_SHOP_SLUG: z.string().optional(),

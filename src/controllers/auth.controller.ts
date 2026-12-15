@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express'
 import { hash, verify } from '@node-rs/argon2'
+import { OAuth2Client } from 'google-auth-library'
 import { z } from 'zod'
 import { config } from '../config.js'
 import { db } from '../db.js'
@@ -124,6 +125,35 @@ export async function login(req: Request, res: Response) {
   const shop = await resolveShop(b.shop_slug)
   const customer = await ensureCustomer(user.id, shop.id)
   await db().$transaction(tx => audit(tx, { shopId: shop.id, actorId: user.id, action: 'auth.login', entityType: 'user', entityId: user.id, ip: req.ip }))
+  ok(res, customerSession(user, shop.id, customer.customerCode))
+}
+
+const googleClient = new OAuth2Client()
+
+// "Continue with Google": the app sends the Google ID token; we verify it (signature, expiry, audience) and never trust the client.
+export async function googleSignIn(req: Request, res: Response) {
+  const b = z.object({ id_token: z.string().min(20).max(4000), shop_slug: slug }).parse(req.body)
+  const audience = (config.GOOGLE_CLIENT_IDS ?? '').split(',').map(s => s.trim()).filter(Boolean)
+  if (!audience.length) throw new AppError(503, 'google_not_configured', 'Google sign-in is not available right now')
+  const payload = await googleClient.verifyIdToken({ idToken: b.id_token, audience }).then(t => t.getPayload()).catch(() => null)
+  if (!payload?.sub || !payload.email || !payload.email_verified) throw unauthorized('invalid_google_token', 'Google sign-in failed. Please try again.')
+
+  const email = payload.email.toLowerCase()
+  let user = await userModel.findByGoogleSub(payload.sub) ?? await userModel.findByEmail(email)
+  if (user && (user.deletedAt || user.status !== 'active')) throw unauthorized('invalid_google_token', 'Google sign-in failed. Please try again.')
+  if (!user) user = await userModel.create({ googleSub: payload.sub, email, fullName: (payload.name ?? email.split('@')[0]).trim().slice(0, 100) })
+  else if (!user.googleSub) user = await userModel.update(user.id, { googleSub: payload.sub })
+
+  const admins = await userModel.adminships(user.id)
+  if (admins.length > 0) {
+    const shopId = admins[0].shopId
+    await db().$transaction(tx => audit(tx, { shopId, actorId: user.id, action: 'auth.login_google_admin', entityType: 'user', entityId: user.id, ip: req.ip }))
+    return ok(res, { token: signToken(user.id, { admin: true }), role: 'admin',
+      user: { id: user.id, full_name: user.fullName, email: user.email }, shop_id: shopId })
+  }
+  const shop = await resolveShop(b.shop_slug)
+  const customer = await ensureCustomer(user.id, shop.id)
+  await db().$transaction(tx => audit(tx, { shopId: shop.id, actorId: user.id, action: 'auth.login_google', entityType: 'user', entityId: user.id, ip: req.ip }))
   ok(res, customerSession(user, shop.id, customer.customerCode))
 }
 
